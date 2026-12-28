@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use super::unix::{fallback_terminal, hostname, terminal_width, user};
@@ -325,18 +325,95 @@ fn ini_value(text: &str, section: &str, key: &str) -> Option<String> {
     None
 }
 
+fn user_config() -> Option<PathBuf> {
+    env("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| util::home().map(|h| h.join(".config")))
+}
+
+fn is_plasma() -> bool {
+    graphical() && desktop_id().is_some_and(|d| d.eq_ignore_ascii_case("kde"))
+}
+
+/// Plasma only writes a setting to ~/.config/kdeglobals when it differs from
+/// the global theme. The theme's own values are in ~/.config/kdedefaults, and
+/// distro defaults are in the system config directories.
+fn kde_config_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(config) = user_config() {
+        dirs.push(config.join("kdedefaults"));
+        dirs.insert(0, config);
+    }
+    let system = env("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into());
+    dirs.extend(system.split(':').filter(|d| !d.is_empty()).map(PathBuf::from));
+    dirs
+}
+
+fn kde_setting(dirs: &[PathBuf], section: &str, key: &str) -> Option<String> {
+    dirs.iter()
+        .filter_map(|d| read(d.join("kdeglobals")))
+        .find_map(|t| ini_value(&t, section, key))
+}
+
+/// The global theme's id, e.g. "org.kde.breezedark.desktop".
+fn plasma_theme_id(dirs: &[PathBuf]) -> Option<String> {
+    dirs.iter().find_map(|d| {
+        read(d.join("kdeglobals"))
+            .and_then(|t| ini_value(&t, "KDE", "LookAndFeelPackage"))
+            .or_else(|| read(d.join("package")).map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+    })
+}
+
+/// The name System Settings shows for a global theme, e.g. "Breeze Dark".
+fn plasma_theme_name(id: &str) -> Option<String> {
+    let mut roots = vec![PathBuf::from("/usr/share"), PathBuf::from("/usr/local/share")];
+    roots.extend(util::home().map(|h| h.join(".local/share")));
+    roots.iter().find_map(|r| {
+        let dir = r.join("plasma/look-and-feel").join(id);
+        read(dir.join("metadata.json"))
+            .and_then(|t| plugin_name(&t))
+            .or_else(|| ini_value(&read(dir.join("metadata.desktop"))?, "Desktop Entry", "Name"))
+    })
+}
+
+/// KPlugin.Name from a metadata.json. Authors have a "Name" as well, but they
+/// are nested deeper, so only look two levels down.
+fn plugin_name(json: &str) -> Option<String> {
+    let (mut depth, mut last) = (0, String::new());
+    let mut naming = false;
+    let mut chars = json.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            ':' => naming = depth == 2 && last == "Name",
+            '"' => {
+                last.clear();
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => last.extend(chars.next()),
+                        c => last.push(c),
+                    }
+                }
+                if naming {
+                    return Some(last);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Look a setting up where the running desktop keeps it, then in GTK's file.
-fn desktop_setting(kde: (&str, &str), gsettings: &str, gtk: &str) -> Option<String> {
+fn desktop_setting(gsettings: &str, gtk: &str) -> Option<String> {
     if !graphical() {
         return None;
     }
-    let config = env("XDG_CONFIG_HOME")
-        .map(Into::into)
-        .or_else(|| util::home().map(|h| h.join(".config")))?;
+    let config = user_config()?;
     let desktop = desktop_id().unwrap_or_default().to_lowercase();
-    if desktop == "kde" {
-        return read(config.join("kdeglobals")).and_then(|t| ini_value(&t, kde.0, kde.1));
-    }
     if matches!(desktop.as_str(), "gnome" | "x-cinnamon" | "cinnamon" | "budgie" | "phosh") {
         let schema = if desktop.contains("cinnamon") {
             "org.cinnamon.desktop.interface"
@@ -355,11 +432,18 @@ fn desktop_setting(kde: (&str, &str), gsettings: &str, gtk: &str) -> Option<Stri
 }
 
 pub fn theme() -> Option<String> {
-    desktop_setting(("KDE", "LookAndFeelPackage"), "gtk-theme", "gtk-theme-name")
+    if is_plasma() {
+        let id = plasma_theme_id(&kde_config_dirs())?;
+        return Some(plasma_theme_name(&id).unwrap_or(id));
+    }
+    desktop_setting("gtk-theme", "gtk-theme-name")
 }
 
 pub fn icons() -> Option<String> {
-    desktop_setting(("Icons", "Theme"), "icon-theme", "gtk-icon-theme-name")
+    if is_plasma() {
+        return kde_setting(&kde_config_dirs(), "Icons", "Theme");
+    }
+    desktop_setting("icon-theme", "gtk-icon-theme-name")
 }
 
 // ---- hardware -------------------------------------------------------------
@@ -500,6 +584,14 @@ mod tests {
         e[77..90].copy_from_slice(b"DELL U2720Q\n ");
         assert_eq!(edid_name(&e).as_deref(), Some("DELL U2720Q"));
         assert_eq!(edid_name(&[]), None);
+    }
+
+    #[test]
+    fn plasma_metadata() {
+        let t = r#"{"KPlugin": {"Authors": [{"Email": "a@b", "Name": "KDE Team"}],
+            "Id": "x", "Name": "Breeze \"Dark\"", "Name[de]": "Dunkel"}}"#;
+        assert_eq!(plugin_name(t).as_deref(), Some("Breeze \"Dark\""));
+        assert_eq!(plugin_name("{}"), None);
     }
 
     #[test]
