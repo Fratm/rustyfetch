@@ -22,6 +22,8 @@ pub struct Config {
     pub gap: usize,
     pub disks: Vec<String>,
     pub json: bool,
+    /// Classic BBS ANSI: CP437, CR LF, 16 colors, 80 columns.
+    pub ansi: bool,
 }
 
 impl Default for Config {
@@ -36,6 +38,7 @@ impl Default for Config {
             gap: 3,
             disks: Vec::new(),
             json: false,
+            ansi: false,
         }
     }
 }
@@ -60,6 +63,7 @@ USAGE: rustyfetch [OPTIONS]
       --color <WHEN>       auto, always, never
       --no-blocks          leave out the color blocks
       --stdout             plain text: no logo, no colors
+      --ansi               BBS-style ANSI: CP437, 16 colors, 80 columns
   -j, --json               print the fields as JSON
   -c, --config <FILE>      use this config file
       --print-config       print a commented example config
@@ -143,6 +147,7 @@ pub fn load(args: impl Iterator<Item = String>) -> Result<Action, String> {
             "--color" => settings.push(("color", value(&mut args)?)),
             "--no-logo" => settings.push(("logo", "none".into())),
             "--no-blocks" => settings.push(("color_blocks", "false".into())),
+            "--ansi" => settings.push(("ansi", "true".into())),
             "-j" | "--json" => settings.push(("json", "true".into())),
             "--stdout" => {
                 settings.push(("logo", "none".into()));
@@ -171,6 +176,9 @@ pub fn load(args: impl Iterator<Item = String>) -> Result<Action, String> {
     }
     for (key, value) in settings {
         cfg.set(key, &value)?;
+    }
+    if cfg.ansi && cfg.json {
+        return Err("--ansi and --json cannot be combined".into());
     }
     Ok(Action::Run(cfg))
 }
@@ -235,6 +243,7 @@ impl Config {
             }
             "disks" if value == "auto" => self.disks.clear(),
             "disks" => self.disks = split_list(value),
+            "ansi" => self.ansi = value == "true",
             "json" => self.json = value == "true",
             _ => return Err(format!("unknown setting '{key}'")),
         }
@@ -300,6 +309,8 @@ mod tests {
         assert!(run(&["--fields", "bogus"]).is_err());
         assert!(run(&["--json=yes"]).is_err());
         assert!(run(&["--logo"]).is_err());
+        assert!(run(&["--ansi"]).unwrap().ansi);
+        assert!(run(&["--ansi", "--json"]).is_err());
     }
 
     #[test]

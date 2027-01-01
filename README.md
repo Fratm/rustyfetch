@@ -27,6 +27,7 @@ To cross-compile the Windows version from Fedora:
     rustyfetch --fields os,kernel,memory
     rustyfetch --add localip --disk /,/home
     rustyfetch --json
+    rustyfetch --ansi > system.ans          # for a BBS: CP437, 16 colors, 80 columns
     rustyfetch --help
 
 ## Configure

@@ -1,6 +1,6 @@
 [package]
 name = "rustyfetch"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.80"
 description = "A fast, neofetch-style system info tool in pure Rust for Linux, Windows and macOS"
